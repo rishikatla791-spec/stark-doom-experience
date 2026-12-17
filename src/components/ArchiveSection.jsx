@@ -19,13 +19,13 @@ const ARTIFACTS = [
   },
   {
     id: '02',
-    code: 'FBO // SHADER',
-    title: 'LIQUID DISPLACEMENT',
-    subtitle: 'Ping-Pong Fluid Meniscus',
+    code: 'GLSL // FLUID',
+    title: 'STABLE FLUIDS',
+    subtitle: 'Low-Viscosity Navier-Stokes',
     description:
-      'Velocity-coupled curl advection simulates viscous liquid chrome, warping refraction and RGB dispersion along the living boundary.',
+      'Incompressible velocity-pressure solver injects cursor momentum into half-float ping-pong buffers for thin, fast-flowing liquid reveals.',
     accent: '#D2FF00',
-    metric: '0.016S FRAME BUDGET',
+    metric: '18-STEP JACOBI',
     icon: Shield,
   },
   {

@@ -60,8 +60,8 @@ export default function HeroSection({
         </div>
       </div>
 
-      {/* Center Interactive WebGL Liquid Canvas */}
-      <div className="relative z-10 mx-auto h-full w-full max-w-[1200px]">
+      {/* Full-Viewport Interactive WebGL Low-Viscosity Fluid Canvas */}
+      <div className="relative z-10 h-full w-full">
         <LiquidRevealCanvas
           ironSrc={ironSrc}
           doomSrc={doomSrc}
@@ -96,7 +96,7 @@ export default function HeroSection({
           </span>
         </div>
         <span className="font-mono-tech text-[10px] tracking-[0.16em] text-[#8A8F98]">
-          FLUID MASK // GLSL PING-PONG FBO
+          NAVIER-STOKES // LOW-VISCOSITY FLUID
         </span>
       </div>
 
