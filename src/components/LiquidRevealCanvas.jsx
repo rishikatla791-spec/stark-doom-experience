@@ -19,7 +19,6 @@ const BASE_VERT = /* glsl */ `
   }
 `;
 
-// Injects watery velocity or fluid mask density along continuous pointer segment
 const SPLAT_FRAG = /* glsl */ `
   precision highp float;
 
@@ -100,7 +99,7 @@ const VORTICITY_FRAG = /* glsl */ `
 
     vec2 vel = texture2D(uVelocity, vUv).xy;
     vel += force * uDt;
-    vel = clamp(vel, vec2(-1000.0), vec2(1000.0));
+    vel = clamp(vel, vec2(-600.0), vec2(600.0));
     gl_FragColor = vec4(vel, 0.0, 1.0);
   }
 `;
@@ -207,7 +206,7 @@ const ADVECT_FRAG = /* glsl */ `
   }
 `;
 
-// Clean, watery, low-viscosity reveal composite (inspired by landonorris.com)
+// Cursor-local (~180px) low-viscosity watery liquid lens revealing Doom only beneath pointer
 const COMP_FRAG = /* glsl */ `
   precision highp float;
 
@@ -218,6 +217,10 @@ const COMP_FRAG = /* glsl */ `
   uniform vec2 uResolution;
   uniform vec2 uImageRes;
   uniform vec2 uMouse;
+  uniform vec2 uSmoothMouse;
+  uniform float uHoverStrength;
+  uniform float uCursorSpeed;
+  uniform float uTime;
   uniform float uForceReveal;
 
   varying vec2 vUv;
@@ -244,51 +247,103 @@ const COMP_FRAG = /* glsl */ `
     return texture2D(tex, uv);
   }
 
+  float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  }
+
+  float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+      mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+      u.y
+    );
+  }
+
+  float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 3; i++) {
+      v += a * noise(p);
+      p = p * 2.03 + vec2(17.1, 31.7);
+      a *= 0.5;
+    }
+    return v;
+  }
+
   void main() {
     vec2 texel = 1.0 / max(uResolution, vec2(1.0));
 
     float dye = texture2D(uDyeTex, vUv).r;
     vec2 vel = texture2D(uVelTex, vUv).xy;
-    float speed = clamp(length(vel) * 0.012, 0.0, 1.0);
+    float velMag = clamp(length(vel) * 0.015, 0.0, 1.0);
 
-    // Thin watery gradient for delicate crystal refraction (zero thick goo)
+    // Organic watery warp around the pointer using live Navier-Stokes velocity + gentle animated FBM
+    vec2 fbmWarp = vec2(
+      fbm(vUv * 9.5 + vec2(uTime * 0.85, -uTime * 0.55)) - 0.5,
+      fbm(vUv * 9.5 + vec2(-uTime * 0.65, uTime * 0.75)) - 0.5
+    );
+    vec2 fluidOffsetPx = vel * 0.45 + fbmWarp * (36.0 + uCursorSpeed * 28.0);
+
+    // Contained cursor-local lens (~175px base radius, slightly breathing with cursor speed)
+    vec2 deltaPx = (vUv - uSmoothMouse) * uResolution;
+    float distPx = length(deltaPx + fluidOffsetPx);
+    float rawDistPx = length(deltaPx);
+
+    float lensRadius = (152.0 + clamp(uCursorSpeed * 38.0, 0.0, 40.0)) * uHoverStrength;
+    float lensMask = smoothstep(lensRadius + 34.0, max(lensRadius - 42.0, 1.0), distPx) * uHoverStrength;
+
+    // Fast-dissipating Navier-Stokes wake strictly clamped within a 220px local envelope
+    float envelope = smoothstep(230.0, 130.0, rawDistPx);
+    float wakeMask = smoothstep(0.14, 0.42, dye) * envelope * uHoverStrength;
+
+    float localReveal = clamp(max(lensMask, wakeMask), 0.0, 1.0);
+    float fluidMask = mix(localReveal, 1.0, uForceReveal);
+
+    // Compute spatial gradient of localReveal for watery surface meniscus & subtle ripple
     float dL = texture2D(uDyeTex, vUv - vec2(texel.x * 3.0, 0.0)).r;
     float dR = texture2D(uDyeTex, vUv + vec2(texel.x * 3.0, 0.0)).r;
     float dD = texture2D(uDyeTex, vUv - vec2(0.0, texel.y * 3.0)).r;
     float dU = texture2D(uDyeTex, vUv + vec2(0.0, texel.y * 3.0)).r;
-    vec2 grad = clamp(vec2(dR - dL, dU - dD), vec2(-0.4), vec2(0.4));
+    vec2 dyeGrad = clamp(vec2(dR - dL, dU - dD), vec2(-0.35), vec2(0.35));
 
-    // Crisp watery reveal threshold (organic fluid tear, not heavy blur)
-    float fluidMask = smoothstep(0.08, 0.28, dye);
-    fluidMask = mix(fluidMask, 1.0, uForceReveal);
+    // Radial watery lens normal inside the 220px active patch
+    vec2 radialDir = normalize(deltaPx + vec2(0.0001));
+    float borderWeight = smoothstep(0.02, 0.48, localReveal) * (1.0 - smoothstep(0.52, 0.98, localReveal));
 
     // Subtle pointer parallax
-    vec2 parallax = (uMouse - 0.5) * 0.012;
+    vec2 parallax = (uSmoothMouse - 0.5) * 0.012;
     vec2 baseUv = getContainUv(vUv + parallax, uResolution, uImageRes);
 
-    // Soft, thin watery displacement strictly inside active fluid wake
-    float activeArea = smoothstep(0.015, 0.14, dye);
-    vec2 waterRipple = ((vel * 0.00012) - grad * 0.0055) * activeArea;
-    float chroma = (length(grad) * 0.002 + speed * 0.0012) * activeArea * (1.0 - uForceReveal);
+    // Thin, watery low-viscosity refraction localized solely to the cursor patch
+    vec2 waterRipple = (
+      (vel * 0.00014) -
+      dyeGrad * 0.004 +
+      radialDir * borderWeight * 0.0065 +
+      fbmWarp * localReveal * 0.0045
+    ) * (1.0 - uForceReveal);
+
+    float chroma = (borderWeight * 0.0024 + velMag * 0.0012 * envelope) * (1.0 - uForceReveal);
 
     vec4 ironR = sampleBounded(uIronTex, baseUv + waterRipple + vec2(chroma, 0.0));
     vec4 ironG = sampleBounded(uIronTex, baseUv + waterRipple);
     vec4 ironB = sampleBounded(uIronTex, baseUv + waterRipple - vec2(chroma, 0.0));
     vec4 ironCol = vec4(ironR.r, ironG.g, ironB.b, ironG.a);
 
-    vec4 doomR = sampleBounded(uDoomTex, baseUv + waterRipple * 0.65 - vec2(chroma * 0.8, 0.0));
-    vec4 doomG = sampleBounded(uDoomTex, baseUv + waterRipple * 0.65);
-    vec4 doomB = sampleBounded(uDoomTex, baseUv + waterRipple * 0.65 + vec2(chroma * 0.8, 0.0));
+    vec4 doomR = sampleBounded(uDoomTex, baseUv + waterRipple * 0.7 - vec2(chroma, 0.0));
+    vec4 doomG = sampleBounded(uDoomTex, baseUv + waterRipple * 0.7);
+    vec4 doomB = sampleBounded(uDoomTex, baseUv + waterRipple * 0.7 + vec2(chroma, 0.0));
     vec4 doomCol = vec4(doomR.r, doomG.g, doomB.b, doomG.a);
 
     vec4 blended = mix(ironCol, doomCol, fluidMask);
     vec3 color = blended.rgb;
     float alpha = blended.a;
 
-    // Whisper-thin liquid shimmer along active water edge (effortless & crisp, never thick neon)
-    float edgeBand = smoothstep(0.06, 0.22, fluidMask) * (1.0 - smoothstep(0.32, 0.68, fluidMask));
-    float sheen = clamp(length(grad) * 1.6 + speed * 0.4, 0.0, 0.55);
-    color += vec3(0.45, 1.0, 0.72) * edgeBand * sheen * 0.42 * alpha * (1.0 - uForceReveal);
+    // Delicate watery specular rim strictly along the local liquid lens edge
+    float shimmer = borderWeight * (0.35 + velMag * 0.45) * alpha * (1.0 - uForceReveal);
+    color += vec3(0.42, 1.0, 0.68) * shimmer * 0.36;
 
     // Subtle bottom fade into telemetry bar
     alpha *= smoothstep(0.0, 0.14, vUv.y);
@@ -332,7 +387,6 @@ export default function LiquidRevealCanvas({
     renderer.domElement.style.height = '100%';
     container.appendChild(renderer.domElement);
 
-    // Enable float/half-float render targets for negative fluid velocities
     const gl = renderer.getContext();
     const hasFloatExt =
       gl.getExtension('EXT_color_buffer_float') ||
@@ -429,14 +483,14 @@ export default function LiquidRevealCanvas({
       uPoint: { value: new THREE.Vector2(0.5, 0.5) },
       uPrevPoint: { value: new THREE.Vector2(0.5, 0.5) },
       uValue: { value: new THREE.Vector3() },
-      uRadius: { value: 0.0028 },
+      uRadius: { value: 0.002 },
     });
 
     const curlPass = createPass(CURL_FRAG, { uVelocity: { value: null } });
     const vorticityPass = createPass(VORTICITY_FRAG, {
       uVelocity: { value: null },
       uCurl: { value: null },
-      uCurlStrength: { value: 18.0 },
+      uCurlStrength: { value: 16.0 },
       uDt: { value: 0.016 },
     });
     const divergencePass = createPass(DIVERGENCE_FRAG, { uVelocity: { value: null } });
@@ -457,7 +511,7 @@ export default function LiquidRevealCanvas({
       uSource: { value: null },
       uVelTexelSize: { value: velocity.texelSize },
       uDt: { value: 0.016 },
-      uDissipation: { value: 0.22 },
+      uDissipation: { value: 0.85 },
     });
     const compPass = createPass(
       COMP_FRAG,
@@ -469,6 +523,10 @@ export default function LiquidRevealCanvas({
         uResolution: { value: new THREE.Vector2(width, height) },
         uImageRes: { value: imageRes },
         uMouse: { value: new THREE.Vector2(0.5, 0.5) },
+        uSmoothMouse: { value: new THREE.Vector2(0.5, 0.5) },
+        uHoverStrength: { value: 0 },
+        uCursorSpeed: { value: 0 },
+        uTime: { value: 0 },
         uForceReveal: { value: 0 },
       },
       true
@@ -479,44 +537,58 @@ export default function LiquidRevealCanvas({
       renderer.render(pass.scene, orthoCamera);
     };
 
-    // Snappy, zero-sluggishness pointer state
     const pointer = {
       x: 0.5,
       y: 0.5,
       prevX: 0.5,
       prevY: 0.5,
+      smoothX: 0.5,
+      smoothY: 0.5,
       dx: 0,
       dy: 0,
+      speed: 0,
       moved: false,
       inside: false,
+      lastMoveAt: 0,
     };
 
     let smoothForce = 0;
-    let activeDecay = 0;
+    let smoothHover = 0;
 
+    // Check if pointer is actually over the central portrait column (rough ~46% center width)
+    // so hovering empty black margins doesn't falsely light up telemetry
     const handlePointer = (clientX, clientY) => {
       const rect = container.getBoundingClientRect();
       const nx = Math.min(Math.max((clientX - rect.left) / Math.max(rect.width, 1), 0), 1);
       const ny = Math.min(Math.max(1.0 - (clientY - rect.top) / Math.max(rect.height, 1), 0), 1);
 
+      const portraitHalfSpan = Math.min(0.28, (height * 0.34) / Math.max(width, 1));
+      const overPortrait = Math.abs(nx - 0.5) <= portraitHalfSpan && ny >= 0.04 && ny <= 0.94;
+
       if (!pointer.inside) {
         pointer.prevX = nx;
         pointer.prevY = ny;
-        pointer.inside = true;
+        pointer.smoothX = nx;
+        pointer.smoothY = ny;
       } else {
         pointer.prevX = pointer.x;
         pointer.prevY = pointer.y;
       }
+      pointer.inside = overPortrait;
       pointer.x = nx;
       pointer.y = ny;
 
       const aspect = width / Math.max(height, 1);
       pointer.dx = (pointer.x - pointer.prevX) * aspect;
       pointer.dy = pointer.y - pointer.prevY;
-      pointer.moved = Math.hypot(pointer.dx, pointer.dy) > 0.0001;
-      activeDecay = 1.0;
+      const d = Math.hypot(pointer.dx, pointer.dy);
+      if (d > 0.0001 && overPortrait) {
+        pointer.moved = true;
+        pointer.speed = Math.min(d * 35, 1.5);
+        pointer.lastMoveAt = performance.now();
+      }
 
-      if (onHoverChange) onHoverChange(true);
+      if (onHoverChange) onHoverChange(overPortrait);
     };
 
     const onMouseMove = (e) => handlePointer(e.clientX, e.clientY);
@@ -549,23 +621,32 @@ export default function LiquidRevealCanvas({
     window.addEventListener('resize', handleResize);
 
     let lastTime = performance.now();
+    let elapsed = 0;
     let rafId = 0;
 
     const animate = (now) => {
       rafId = requestAnimationFrame(animate);
       const dt = Math.min((now - lastTime) / 1000, 0.025);
       lastTime = now;
+      elapsed += dt;
 
+      // Smooth cursor tracking & organic heal-back when cursor leaves
+      pointer.smoothX += (pointer.x - pointer.smoothX) * 0.28;
+      pointer.smoothY += (pointer.y - pointer.smoothY) * 0.28;
+      pointer.speed *= 0.9;
+
+      const targetHover = pointer.inside ? 1.0 : 0.0;
+      const hoverLerp = pointer.inside ? 0.18 : 0.085;
+      smoothHover += (targetHover - smoothHover) * hoverLerp;
       smoothForce += (forceRevealRef.current - smoothForce) * 0.09;
-      activeDecay = Math.max(0, activeDecay - dt * 0.75);
 
       const aspect = width / Math.max(height, 1);
 
-      // 1. Splat pointer velocity & watery fluid density
+      // 1. Localized watery velocity & short-lived wake splat
       if (pointer.moved) {
         const speed = Math.hypot(pointer.dx, pointer.dy);
-        const radius = THREE.MathUtils.clamp(0.0016 + speed * 0.025, 0.0016, 0.0052);
-        const velForce = 5600;
+        const radius = THREE.MathUtils.clamp(0.0012 + speed * 0.014, 0.0012, 0.0028);
+        const velForce = 2100;
 
         splatPass.mat.uniforms.uAspect.value = aspect;
         splatPass.mat.uniforms.uPoint.value.set(pointer.x, pointer.y);
@@ -580,25 +661,15 @@ export default function LiquidRevealCanvas({
 
         splatPass.mat.uniforms.uTexelSize.value = dye.texelSize;
         splatPass.mat.uniforms.uTarget.value = dye.read.texture;
-        splatPass.mat.uniforms.uValue.value.set(1.0, 1.0, 1.0);
+        splatPass.mat.uniforms.uValue.value.set(0.75, 0.75, 0.75);
         splatPass.mat.uniforms.uRadius.value = radius * 1.1;
         blit(splatPass, dye.write);
         dye.swap();
 
         pointer.moved = false;
-      } else if (pointer.inside) {
-        splatPass.mat.uniforms.uAspect.value = aspect;
-        splatPass.mat.uniforms.uPoint.value.set(pointer.x, pointer.y);
-        splatPass.mat.uniforms.uPrevPoint.value.set(pointer.x, pointer.y);
-        splatPass.mat.uniforms.uTexelSize.value = dye.texelSize;
-        splatPass.mat.uniforms.uTarget.value = dye.read.texture;
-        splatPass.mat.uniforms.uValue.value.set(0.16, 0.16, 0.16);
-        splatPass.mat.uniforms.uRadius.value = 0.002;
-        blit(splatPass, dye.write);
-        dye.swap();
       }
 
-      // 2. Curl & Vorticity confinement (organic swirling eddies)
+      // 2. Curl & Vorticity
       curlPass.mat.uniforms.uTexelSize.value = velocity.texelSize;
       curlPass.mat.uniforms.uVelocity.value = velocity.read.texture;
       blit(curlPass, curl);
@@ -615,7 +686,7 @@ export default function LiquidRevealCanvas({
       divergencePass.mat.uniforms.uVelocity.value = velocity.read.texture;
       blit(divergencePass, divergence);
 
-      // 4. Pressure clear + Jacobi solver (incompressible low-viscosity splash)
+      // 4. Pressure solve
       clearPass.mat.uniforms.uTexelSize.value = pressure.texelSize;
       clearPass.mat.uniforms.uTexture.value = pressure.read.texture;
       blit(clearPass, pressure.write);
@@ -623,7 +694,7 @@ export default function LiquidRevealCanvas({
 
       pressurePass.mat.uniforms.uTexelSize.value = velocity.texelSize;
       pressurePass.mat.uniforms.uDivergence.value = divergence.texture;
-      for (let i = 0; i < 18; i++) {
+      for (let i = 0; i < 16; i++) {
         pressurePass.mat.uniforms.uPressure.value = pressure.read.texture;
         blit(pressurePass, pressure.write);
         pressure.swap();
@@ -636,29 +707,33 @@ export default function LiquidRevealCanvas({
       blit(gradSubPass, velocity.write);
       velocity.swap();
 
-      // 6. Low-viscosity Advection (very low velocity dissipation = effortless watery glide)
+      // 6. Fast-dissipating, low-viscosity localized advection
       advectPass.mat.uniforms.uVelTexelSize.value = velocity.texelSize;
       advectPass.mat.uniforms.uTexelSize.value = velocity.texelSize;
       advectPass.mat.uniforms.uVelocity.value = velocity.read.texture;
       advectPass.mat.uniforms.uSource.value = velocity.read.texture;
       advectPass.mat.uniforms.uDt.value = dt;
-      advectPass.mat.uniforms.uDissipation.value = 0.22;
+      advectPass.mat.uniforms.uDissipation.value = 1.1;
       blit(advectPass, velocity.write);
       velocity.swap();
 
-      // Dye advection (longer flow & smooth watery dissipation)
+      // Fast heal-back on wake dye (2.4 dissipation -> lingers ~0.4s locally then heals)
       advectPass.mat.uniforms.uVelTexelSize.value = velocity.texelSize;
       advectPass.mat.uniforms.uTexelSize.value = dye.texelSize;
       advectPass.mat.uniforms.uVelocity.value = velocity.read.texture;
       advectPass.mat.uniforms.uSource.value = dye.read.texture;
-      advectPass.mat.uniforms.uDissipation.value = 0.58;
+      advectPass.mat.uniforms.uDissipation.value = 2.4;
       blit(advectPass, dye.write);
       dye.swap();
 
-      // 7. Composite Iron Man -> Watery Doom Reveal to screen
+      // 7. Composite Iron Man with localized watery Doom lens
       compPass.mat.uniforms.uDyeTex.value = dye.read.texture;
       compPass.mat.uniforms.uVelTex.value = velocity.read.texture;
       compPass.mat.uniforms.uMouse.value.set(pointer.x, pointer.y);
+      compPass.mat.uniforms.uSmoothMouse.value.set(pointer.smoothX, pointer.smoothY);
+      compPass.mat.uniforms.uHoverStrength.value = smoothHover;
+      compPass.mat.uniforms.uCursorSpeed.value = pointer.speed;
+      compPass.mat.uniforms.uTime.value = elapsed;
       compPass.mat.uniforms.uForceReveal.value = smoothForce;
 
       renderer.setRenderTarget(null);
@@ -668,9 +743,9 @@ export default function LiquidRevealCanvas({
 
       if (onRevealProgress) {
         onRevealProgress({
-          x: pointer.x,
-          y: pointer.y,
-          active: activeDecay > 0.05 || smoothForce > 0.1,
+          x: pointer.smoothX,
+          y: pointer.smoothY,
+          active: smoothHover > 0.08 || smoothForce > 0.1,
           forced: smoothForce > 0.5,
         });
       }
@@ -720,7 +795,7 @@ export default function LiquidRevealCanvas({
     <div
       ref={containerRef}
       className="relative w-full h-full select-none touch-none"
-      aria-label="Interactive Iron Man to Doctor Doom low-viscosity WebGL fluid reveal"
+      aria-label="Interactive Iron Man to Doctor Doom cursor-local WebGL liquid lens reveal"
     />
   );
 }
